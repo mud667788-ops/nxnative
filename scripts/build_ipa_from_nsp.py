@@ -1703,12 +1703,23 @@ def check_formats(dirs):
         say(f'[RED] {msg}\npacked as they are (--allow-damaged)')
 
 
-def scan_dump(dump, want=None):   # a dump folder as scan_nsps gives a folder of NSPs, with folders for the packages: (title ID, {'base', 'updates', 'dlc', 'dump': True, 'aoc_base'})
-    try: app, vers, dlc = pack_dump.scan(dump)
+def scan_dump(dump, want=None, package=''):
+    """Select the program of the version to pack; the dump's DLC belongs to the base application."""
+    try:
+        app, vers, dlc = pack_dump.scan(dump)
+        base = pack_dump.base_of(dump)
+        versions = {f'v{v}': src for v, src in vers.items()}
+        if base is not None: versions.setdefault('v0', base)
+        selected = package or max(versions, key=vnum)
+        if selected not in versions: raise BuildError(f'the version to pack (-p / PACKAGE) is not in the folder, which holds {", ".join(sorted(versions, key=vnum))}')
+        pid = pack_dump.version_program_id(versions[selected], app)
+        _, aoc_base = pack_dump.identities(dump, app, vers)
+        if base is not None and pid != app: base = None
+        updates = [(v, src) for v, src in sorted(vers.items())
+                   if not pack_dump.has_code(src) or pack_dump.version_program_id(src, app) == pid]
     except pack_dump.Error as e: raise BuildError(str(e)) from e
-    if want is not None and want != app: raise BuildError(f'no game {want:016X} (--title-id / TITLE_ID) in {dump}, which holds {app:016X}')
-    _, aoc_base = pack_dump.identities(dump, app, vers)
-    return app, {'base': pack_dump.base_of(dump), 'updates': sorted(vers.items()), 'dlc': [(tid, None, roms) for tid, roms in dlc.items()], 'dump': True, 'aoc_base': aoc_base}
+    if want is not None and want not in (app, pid): raise BuildError(f'no game {want:016X} (--title-id / TITLE_ID) in {dump}, which holds {pid:016X}')
+    return pid, {'base': base, 'updates': updates, 'dlc': [(tid, None, roms) for tid, roms in dlc.items()], 'dump': True, 'aoc_base': aoc_base}
 
 
 def extract_dump(ex, name, src, app, total=None):   # one version of a dump folder (src: base/ or updates/<version>/) into the layout extract makes; the code modules and the image are kept while unchanged
@@ -1726,6 +1737,8 @@ def extract_dump(ex, name, src, app, total=None):   # one version of a dump fold
 def packed_romfs(repo, game, app):
     source = rfs.source(game)
     profile = repo / 'dm/games' / f'{app:016X}'
+    defaults = profile / 'romfs_defaults'
+    files = sorted(p for p in defaults.rglob('*') if p.is_file())
     for name, adapter, path in (('feral_defaults.tsv', feral_defaults, feral_defaults.PATH),
                                 ('kt_defaults.tsv', kt_defaults, kt_defaults.PATH),
                                 ('basil_defaults.tsv', basil_defaults, None),
@@ -1734,38 +1747,51 @@ def packed_romfs(repo, game, app):
         if rules.is_file():
             break
     else:
-        return source
+        if not files:
+            return source
+        adapter, path = None, None
     # The title can have a provisional profile. Keep its native defaults with the title's build inputs in the repository.
-    settings = [line.split('\t') for line in rules.read_text().splitlines() if line.strip() and not line.startswith('#')]
     dst = game / 'RomFS.defaults.img'
     stamp = dst.with_suffix('.key')
     source_id = romfs_image.file_identity(source)
-    adapter_src = adapter.__file__
-    if adapter_src is None:
-        raise BuildError(f'{adapter.__name__} has no source file to fingerprint')
-    inputs = fingerprint(source_id, ('files', [rules, Path(adapter_src), Path(romfs_image.__file__)]))
+    relpaths = [p.relative_to(defaults) for p in files]
+    input_files = [Path(romfs_image.__file__), *files]
+    if adapter is not None:
+        if adapter.__file__ is None:
+            raise BuildError(f'{adapter.__name__} has no source file to fingerprint')
+        input_files.extend((rules, Path(adapter.__file__)))
+    inputs = fingerprint(source_id, [p.as_posix() for p in relpaths], ('files', input_files))
     if dst.is_file() and reused(stamp, fingerprint(inputs, romfs_image.file_identity(dst))) is not None:
         return rfs.Path(dst)
-    count = len(settings) - (path is None)
+
+    count, paths, changes, additions = 0, [], [], []
     try:
-        if adapter is ue3_defaults:
-            paths = ue3_defaults.archive_paths(source, settings)
-        else:
-            paths = [path if path is not None else basil_defaults.archive_path(settings)]
         image = rfs.Image(source)
-        changes = []
-        for path in paths:
-            key = image.find(path)
-            if image.entry(key)[-2:] != (1, 0):
-                raise ValueError('the game specification is not an intact file')
-            data = (source / path).read_bytes()
-            updated = adapter.apply(data, settings)
-            if updated != data:
-                changes.append((key, updated))
+        if adapter is not None:
+            settings = [line.split('\t') for line in rules.read_text().splitlines() if line.strip() and not line.startswith('#')]
+            count = len(settings) - (path is None)
+            if adapter is ue3_defaults:
+                paths = ue3_defaults.archive_paths(source, settings)
+            else:
+                paths = [path if path is not None else basil_defaults.archive_path(settings)]
+            for path in paths:
+                key = image.find(path)
+                if image.entry(key)[-2:] != (1, 0):
+                    raise ValueError('the game specification is not an intact file')
+                data = (source / path).read_bytes()
+                updated = adapter.apply(data, settings)
+                if updated != data:
+                    changes.append((key, updated))
+        for file, relative in zip(files, relpaths):
+            try:
+                image.find(relative.as_posix())
+            except FileNotFoundError:
+                image.find(relative.parent.as_posix())
+                additions.append((relative, file.read_bytes()))
     except (FileNotFoundError, NotADirectoryError, ValueError) as error:
-        say(f'[RED] Cannot set native defaults in {path or rules.name} ({error}). Using the original game image.')
+        say(f'[RED] Cannot set native defaults in {path or profile.name} ({error}). Using the original game image.')
         return source
-    if not changes:
+    if not changes and not additions:
         return source
     with tempfile.TemporaryDirectory(prefix='romfs-defaults-', dir=game) as tmp:
         staged = Path(tmp) / dst.name
@@ -1774,10 +1800,17 @@ def packed_romfs(repo, game, app):
             raise BuildError(f'RomFS changed while preparing game defaults: {source}')
         for key, updated in changes:
             romfs_image.replace_file(rfs.Image(staged), key, updated)
+        for relative, data in additions:
+            image = rfs.Image(staged)
+            parent = image.find(relative.parent.as_posix())
+            romfs_image.add_file(image, parent, relative.name, data)
         os.replace(staged, dst)
     atomic_text(stamp, fingerprint(inputs, romfs_image.file_identity(dst)) + '\n')
-    location = paths[0] if len(paths) == 1 else f'{len(paths)} config archives'
-    say(f'game defaults: applied {count} native settings in {location}')
+    if changes:
+        location = paths[0] if len(paths) == 1 else f'{len(paths)} config archives'
+        say(f'game defaults: applied {count} native settings in {location}')
+    for relative, _ in additions:
+        say(f'game defaults: added {relative.as_posix()}')
     return rfs.Path(dst)
 
 
@@ -1913,7 +1946,7 @@ def _nrr_files(romfs):
     return sorted(out)
 
 
-def resolve_exefs_patches(cli_dirs, setting_spec='', env_spec=''):
+def resolve_exefs_patches(cli_dirs, setting_spec='', env_spec: str | None = None):
     """Resolve and validate ExeFS code patch folders in priority order (CLI > setting > DM_EXEFS_PATCHES).
 
     Returns a colon-separated string of resolved folder paths, or '' when none are configured."""
@@ -4107,7 +4140,7 @@ def _main(args, cleanup):
                     + ', '.join(f'{i} ({pid:016X})' for i, (pid, _, _) in sorted(fam['nup'].siblings.items())) + f' go beside its own ({pack_nup.PROGRAMS}/), --program picks another')
         if fam['base'] is None: say(pack_nup.NO_BASE)
     elif dump:
-        app, fam = scan_dump(nsp_dir, int(want, 16) if want else None)
+        app, fam = scan_dump(nsp_dir, int(want, 16) if want else None, args.package or PACKAGE)
         say(f'a dump folder: {app:016X}, {len(fam["updates"])} update(s), {len(fam["dlc"])} DLC')
     elif existing:
         app, fam = scan_existing_build(nsp_dir, int(want, 16) if want else None)
