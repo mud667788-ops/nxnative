@@ -95,6 +95,14 @@ class LauncherSettingsTests(unittest.TestCase):
                 names = set(re.findall(r"""['"](_ZN2nn2vi\d+QueryDisplayHdr\w*)['"]""", (ROOT / path).read_text(encoding='utf-8')))
                 self.assertEqual(names, {prefix})
 
+    def test_rumble_strength_stops_at_the_hosts_ceiling(self):   # settings.tsv's slider and haptics_apple.m's RUMBLE_GAIN_MAX (issue #2148)
+        host = re.search(r'#define RUMBLE_GAIN_MAX (\d+(?:\.\d+)?)f', (ROOT / 'dm/host/haptics_apple.m').read_text(encoding='utf-8'))
+        if host is None: self.fail('haptics_apple.m defines no RUMBLE_GAIN_MAX')
+        row = next(line.split('\t') for line in (ROOT / 'dm/games/settings.tsv').read_text(encoding='utf-8').splitlines() if line.startswith('DM_RUMBLE_GAIN\t'))
+        low, high, _ = (float(v) for v in row[2].split(':'))
+        self.assertEqual((row[1], low, high), ('range', 0, float(host.group(1))))
+        self.assertGreaterEqual(high, 12)   # the gain that felt right in Ocarina of Time on a genuine Pro Controller
+
     def test_tv_resolution_is_listed_only_when_modules_query_switch2_display_resolution(self):
         """vi-res: main or an NRO imports QueryDisplayBufferMaxResolution, or ListDisplays alongside an Ounce SDK module"""
         schema = json.loads((ROOT / 'docs/launcher.schema.json').read_text(encoding='utf-8'))
@@ -184,16 +192,44 @@ class LauncherSettingsTests(unittest.TestCase):
         s = build(BOTW, 'nvn')['DM_SHOW_FPS']
         self.assertEqual((s['on'], s['off']), ('1', '0'))
 
-    def test_iphone_switches_only_on_the_iphone(self):   # the frame-rate counter and touch feedback are the iOS front end's (front_ios.m, DmGamepad.m)
+    def test_stick_deadzones_are_choice_rows_on_both_platforms(self):
+        schema = json.loads((ROOT / 'docs/launcher.schema.json').read_text(encoding='utf-8'))
+        want_opts = [['default', 'Default'], ['0', 'Off'], ['5', '5%'], ['10', '10%'], ['15', '15%'], ['20', '20%'], ['25', '25%'], ['30', '30%'], ['40', '40%'], ['50', '50%']]
+        for platform in ('ios', 'mac'):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(settings.nacp, 'languages', return_value=['en-US']), patch.dict(os.environ, {'GFXAPI': 'nvn', 'SETTINGS_PLATFORM': platform}):
+                listed = settings.build(BOTW, tmp, Path(tmp) / 'control.nacp')
+                rows = {r['env']: r for r in listed['settings']}
+                for env in ('DM_STICK_DEADZONE_L', 'DM_STICK_DEADZONE_R'):
+                    s = rows[env]
+                    self.assertEqual((s['kind'], s['section'], s['default'], s['options']), ('choice', 'Controls', 'default', want_opts))
+                self.assertEqual(conforms(listed, schema, schema), [])
+
+    def test_iphone_switches_only_on_the_iphone(self):   # the frame-rate counter, touch feedback and menu button are the iOS front end's (front_ios.m, DmGamepad.m)
         ios, mac = build(BOTW, 'nvn'), build(BOTW, 'nvn', 'mac')
         self.assertEqual(build(BOTW, 'nvn', 'ios').keys(), ios.keys())   # ios when unset
-        self.assertEqual(set(ios) - set(mac), {'DM_SHOW_FPS', 'DM_TOUCH_HAPTICS', 'DM_ROTATION'})
+        self.assertEqual(set(ios) - set(mac), {'DM_SHOW_FPS', 'DM_TOUCH_HAPTICS', 'DM_MENU_BUTTON', 'DM_ROTATION', 'DM_VIEWPORT_CUSTOM', 'DM_VIEWPORT_SCALE', 'DM_VIEWPORT_X', 'DM_VIEWPORT_Y'})
+        menu = ios['DM_MENU_BUTTON']
+        self.assertEqual((menu['section'], menu['kind'], menu['default']), ('Controls', 'choice', 'dim'))
+        self.assertEqual(menu['options'], [['dim', 'Dimmed'], ['fade', 'Auto-hide'], ['off', 'Off']])
         self.assertIn('DM_RUMBLE', mac); self.assertIn('DM_METAL_HUD', mac)
-        self.assertEqual(set(mac) - set(ios), {'DM_FULLSCREEN', 'DM_NVN_ANISO'})   # Mac-only Display mode and NVN texture filtering
+        self.assertEqual(set(mac) - set(ios), {'DM_FULLSCREEN', 'DM_NVN_ANISO', 'DM_PAD_BACKGROUND', 'DM_KBD_PLAYER'})   # Mac-only Display mode, NVN texture filtering, controllers in the background and keyboard mode
         self.assertNotIn('DM_NVN_ANISO', build('0100535012974000', 'vulkan', 'mac'))
         self.assertNotIn('DM_NVN_ANISO', build('010014E00DB56000', 'gl', 'mac'))
         s = mac['DM_FULLSCREEN']
         self.assertEqual((s['kind'], s['default'], s['options'], s['level']), ('choice', '0', [['0', 'Window'], ['1', 'Fullscreen']], 'basic'))
+
+    def test_custom_viewport_is_an_ios_only_toggle_with_dependent_ranges(self):
+        ios = build(BOTW, 'nvn', 'ios')
+        mac = build(BOTW, 'nvn', 'mac')
+        for key in ('DM_VIEWPORT_CUSTOM', 'DM_VIEWPORT_SCALE', 'DM_VIEWPORT_X', 'DM_VIEWPORT_Y'):
+            self.assertNotIn(key, mac)
+        toggle = ios['DM_VIEWPORT_CUSTOM']
+        self.assertEqual((toggle['kind'], toggle['default'], toggle['on'], toggle['off'], toggle['section']), ('toggle', '0', '1', '0', 'Game'))
+        for key, lo, default, step in (('SCALE', 0.6, '1.00', 0.05), ('X', -1, '0', 0.25), ('Y', -1, '0', 0.25)):
+            row = ios[f'DM_VIEWPORT_{key}']
+            self.assertEqual((row['kind'], row['min'], row['max'], row['default'], row['step']), ('range', lo, 1, default, step))
+            self.assertEqual(row['needs'], 'DM_VIEWPORT_CUSTOM=1')
 
     def test_defaults_follow_each_platform_host(self):
         # nvn_mtl.m pso4_on: Mac defaults on, iOS follows the profile. nvn_rec.h rec_on: on by default on both iOS and Mac.
@@ -296,6 +332,13 @@ class LauncherSettingsTests(unittest.TestCase):
                 (Path(tmp) / 'main.fixups.tsv').write_text(f'# RENDER_SCALE\t{value}\n')
                 row = {s['env']: s for s in settings.build(BOTW, tmp, Path(tmp) / 'control.nacp')['settings']}['DM_RENDER_SCALE']
             self.assertEqual((row['min'], row['max']), (0.5, top))
+
+    def test_every_setting_is_a_player_switch(self):   # docs/env_switches.tsv lists each settings row's variable with class player
+        rows = [l.split('\t') for l in (ROOT / 'docs/env_switches.tsv').read_text(encoding='utf-8').splitlines()[1:] if l]
+        cls = {r[0]: r[1] for r in rows if len(r) > 1}
+        keys = {l.split('\t')[0] for l in (ROOT / 'dm/games/settings.tsv').read_text(encoding='utf-8').splitlines() if l and not l.startswith('#') and l.startswith('DM_')}
+        self.assertTrue(keys)
+        self.assertEqual({k: cls.get(k) for k in keys if cls.get(k) != 'player'}, {})
 
     def test_table_format_is_strict(self):
         good = 'DM_X\ttoggle\t-\t0\talways\tGame\tX\n'
